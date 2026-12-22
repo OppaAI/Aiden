@@ -12,11 +12,20 @@ import java.io.File
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private lateinit var web: WebView
     private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var pendingSpeech: String? = null
+    companion object {
+        @Volatile var current: MainActivity? = null
+        val syncing = AtomicBoolean(false)
+    }
+    override fun onResume() { super.onResume(); current = this }
+    override fun onPause() { if (current === this) current = null; super.onPause() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,27 +43,43 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             tts?.language = Locale.UK
             tts?.setPitch(1.1f)
             tts?.setSpeechRate(1.0f)
+            ttsReady = true
+            pendingSpeech?.let { speakNow(it); pendingSpeech = null }
         }
     }
 
-    private fun js(code: String) = runOnUiThread { web.evaluateJavascript(code, null) }
+    private fun js(code: String) { val a = current ?: this; a.runOnUiThread { a.web.evaluateJavascript(code, null) } }
+    private fun speakNow(text: String) {
+        text.chunked(3500).forEachIndexed { i, chunk ->
+            tts?.speak(chunk, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, "aiden-$i")
+        }
+    }
     private fun esc(s: String) = s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
 
     inner class Bridge {
         @JavascriptInterface fun speak(text: String) {
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "aiden")
+            if (ttsReady) speakNow(text) else pendingSpeech = text
+        }
+        @JavascriptInterface fun hideOverlay() {
+            stopService(Intent(this@MainActivity, OverlayService::class.java))
         }
         @JavascriptInterface fun modelStatus(): String {
             val f = File(filesDir, "models/gemma-4-E2B-it.litertlm")
             return if (f.exists()) "Model ready: ${f.length() / 1024 / 1024} MB" else "Model not synced yet"
         }
         @JavascriptInterface fun syncModel(url: String) {
+            if (!syncing.compareAndSet(false, true)) {
+                js("onSyncProgress('Sync already running')"); return
+            }
             thread {
                 try {
                     val dir = File(filesDir, "models").apply { mkdirs() }
                     val tmp = File(dir, "model.part")
                     val out = File(dir, "gemma-4-E2B-it.litertlm")
-                    URL(url).openStream().use { input ->
+                    val conn = URL(url).openConnection().apply {
+                        connectTimeout = 15000; readTimeout = 60000
+                    }
+                    conn.getInputStream().use { input ->
                         tmp.outputStream().use { output ->
                             val buf = ByteArray(1024 * 1024); var done = 0L
                             while (true) {
@@ -70,12 +95,12 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                         val b = ByteArray(1024 * 1024)
                         while (true) { val n = s.read(b); if (n < 0) break; sha.update(b, 0, n) }
                     }
-                    tmp.renameTo(out)
+                    if (!tmp.renameTo(out)) throw IllegalStateException("could not install model file")
                     val hex = sha.digest().joinToString("") { "%02x".format(it) }
                     js("onSyncProgress('Synced. SHA-256 ${esc(hex.take(16))}...')")
                 } catch (e: Exception) {
                     js("onSyncProgress('Sync failed: ${esc(e.message ?: "error")}')")
-                }
+                } finally { syncing.set(false) }
             }
         }
         @JavascriptInterface fun showOverlay() {
