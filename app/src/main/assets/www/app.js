@@ -38,6 +38,9 @@ document.getElementById('sync').addEventListener('click', () => {
 document.getElementById('overlay').addEventListener('click', () => {
   if (window.AidenNative) AidenNative.showOverlay();
 });
+document.getElementById('hideOverlay').addEventListener('click', () => {
+  if (window.AidenNative) AidenNative.hideOverlay();
+});
 function onSyncProgress(text) {
   document.getElementById('syncStatus').textContent = text;
   refreshStatus();
