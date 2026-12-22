@@ -18,8 +18,8 @@ Shell v0.1: avatar UI, chat stub, TTS, model sync, floating overlay.
 Inference wiring is next.
 
 ## Build
-GitHub Actions builds a debug APK on every push
-(`.github/workflows/android.yml`). Locally: Android Studio, or
+GitHub Actions CI (`.github/workflows/android.yml`, on main)
+builds a debug APK on every push. Locally: Android Studio, or
 `gradle assembleDebug` with JDK 17 + Android SDK 35.
 
 Package: `dev.oppaai.aiden` · License: AGPL-3.0
