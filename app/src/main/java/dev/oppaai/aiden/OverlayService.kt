@@ -25,13 +25,13 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START; x = 24; y = 240 }
-        var dx = 0f; var dy = 0f; var moved = false
+        var dx = 0f; var dy = 0f; var downX = 0; var downY = 0; var moved = false
         v.setOnTouchListener { _, e ->
             when (e.action) {
-                MotionEvent.ACTION_DOWN -> { dx = e.rawX - p.x; dy = e.rawY - p.y; moved = false; true }
+                MotionEvent.ACTION_DOWN -> { dx = e.rawX - p.x; dy = e.rawY - p.y; downX = p.x; downY = p.y; moved = false; true }
                 MotionEvent.ACTION_MOVE -> {
                     val nx = (e.rawX - dx).toInt(); val ny = (e.rawY - dy).toInt()
-                    if (kotlin.math.abs(nx - p.x) + kotlin.math.abs(ny - p.y) > 12) moved = true
+                    if (kotlin.math.abs(nx - downX) + kotlin.math.abs(ny - downY) > 12) moved = true
                     p.x = nx; p.y = ny; wm.updateViewLayout(v, p); true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -42,6 +42,7 @@ class OverlayService : Service() {
                 else -> false
             }
         }
+        v.setOnLongClickListener { stopSelf(); true }
         view = v; wm.addView(v, p)
     }
     override fun onDestroy() {
