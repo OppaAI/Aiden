@@ -38,6 +38,7 @@ class MainActivity : Activity(), LifecycleOwner {
     @Volatile private var cameraForeground = true
     @Volatile private var cameraGeneration = 0
     private var analysisExecutor: ExecutorService? = null // main thread only
+    private val retiredExecutors = mutableListOf<ExecutorService>() // main thread only
     companion object { @Volatile var current: MainActivity? = null
         private val syncing = AtomicBoolean(false) // process-wide: survives recreation
         @Volatile var syncStatus: String? = null } // last sync state, for recreated activity
@@ -60,7 +61,9 @@ class MainActivity : Activity(), LifecycleOwner {
     override fun onStop() { if (recording) stoppedByLifecycle = true; recording = false
         cameraForeground = false; lastJpeg = null
         registry.currentState = androidx.lifecycle.Lifecycle.State.CREATED; super.onStop() }
-    override fun onDestroy() { registry.currentState = androidx.lifecycle.Lifecycle.State.DESTROYED; super.onDestroy() }
+    override fun onDestroy() { registry.currentState = androidx.lifecycle.Lifecycle.State.DESTROYED
+        // DESTROYED unbinds CameraX, so executors can shut down now.
+        analysisExecutor?.shutdown(); analysisExecutor = null; shutdownRetired(); super.onDestroy() }
 
     private fun js(code: String) = runOnUiThread { web.evaluateJavascript(code, null) }
     // Sync worker may outlive its activity: route to whichever activity is current now.
@@ -69,29 +72,48 @@ class MainActivity : Activity(), LifecycleOwner {
     private fun esc(s: String) = s.replace("\\","\\\\").replace("'","\\'").replace("\n","\\n")
     private fun modelFile(n: String) = File(filesDir, "models/$n")
 
+    // An executor may only shut down after its camera is unbound, or CameraX
+    // can dispatch a frame to a dead executor. A superseded stop retires its
+    // executor here; the next unbindAll (start, stop, or destroy) drains it.
+    private fun retireExecutor(e: ExecutorService?) { if (e != null) retiredExecutors.add(e) }
+    private fun shutdownRetired() { retiredExecutors.forEach { it.shutdown() }; retiredExecutors.clear() }
+
     private fun startCamera() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             js("onCameraState(false);onStatus('Camera permission needed')"); return }
         val gen = ++cameraGeneration
         val fut = ProcessCameraProvider.getInstance(this)
         fut.addListener({
-            if (gen != cameraGeneration) return@addListener // superseded by cameraOff/newer start
-            try { val provider = fut.get()
+            // Superseded by cameraOff/newer start: no executor created yet, and
+            // the superseding operation drains any retired executors on unbind.
+            if (gen != cameraGeneration) return@addListener
+            var provider: ProcessCameraProvider? = null
+            var previous: ExecutorService? = null
+            var executor: ExecutorService? = null
+            try { provider = fut.get()
                 val analysis = ImageAnalysis.Builder().setBackpressureStrategy(
                     ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
-                analysisExecutor?.shutdown()
-                val executor = Executors.newSingleThreadExecutor().also { analysisExecutor = it }
-                analysis.setAnalyzer(executor) { proxy ->
+                previous = analysisExecutor
+                val newExecutor = Executors.newSingleThreadExecutor()
+                executor = newExecutor; analysisExecutor = newExecutor
+                analysis.setAnalyzer(newExecutor) { proxy ->
                     try { val jpeg = proxyToJpeg(proxy)
                         // Reject late frames from a stopped/superseded camera session.
                         if (gen == cameraGeneration && cameraOn && cameraForeground) lastJpeg = jpeg
                     } finally { proxy.close() } }
                 provider.unbindAll()
+                // Previous camera is unbound now: safe to shut its executor down.
+                previous?.shutdown(); shutdownRetired()
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
                 cameraOn = true
                 js("onCameraState(true);onStatus('Camera on: frame attached to next turn')")
             } catch (e: Exception) { cameraOn = false
-                analysisExecutor?.shutdown(); analysisExecutor = null
+                if (analysisExecutor === executor) analysisExecutor = null
+                // Unbind before shutting any executor down. If even that fails,
+                // retire them for the next successful unbind instead of leaking.
+                try { provider?.unbindAll()
+                    executor?.shutdown(); previous?.shutdown(); shutdownRetired()
+                } catch (_: Exception) { retireExecutor(executor); retireExecutor(previous) }
                 js("onCameraState(false);onStatus('Camera failed: ${esc(e.message ?: "error")}')") }
         }, ContextCompat.getMainExecutor(this))
     }
@@ -101,9 +123,12 @@ class MainActivity : Activity(), LifecycleOwner {
         val executor = analysisExecutor; analysisExecutor = null
         val fut = ProcessCameraProvider.getInstance(this)
         fut.addListener({
-            if (gen != cameraGeneration) return@addListener // newer start/stop owns the camera now
+            // Newer start/stop owns the camera and will unbind it: retire this
+            // executor so that unbind drains it, instead of leaking the thread
+            // or shutting it down while frames can still be dispatched.
+            if (gen != cameraGeneration) { retireExecutor(executor); return@addListener }
             try { fut.get().unbindAll() } catch (_: Exception) {}
-            finally { executor?.shutdown() } // after unbind, so no dispatched frame is rejected
+            finally { executor?.shutdown(); shutdownRetired() } // after unbind
         }, ContextCompat.getMainExecutor(this))
     }
     private fun proxyToJpeg(p: ImageProxy): ByteArray? {
