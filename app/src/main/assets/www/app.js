@@ -1,6 +1,6 @@
 // Aiden LFM3-Omni UI. Native bridge: mic 16k, camera frame, model sync, overlay.
 const chat=document.getElementById('chat'),statusEl=document.getElementById('status');
-let useCamera=false;
+let useCamera=false,cameraPending=false;
 function addMsg(t,c){const d=document.createElement('div');d.className='msg '+c;d.textContent=t;chat.appendChild(d);}
 function onStatus(t){statusEl.textContent=t;}
 function onReply(t){addMsg('Aiden: '+t,'aiden');onStatus('Ready');}
@@ -9,9 +9,14 @@ document.getElementById('form').addEventListener('submit',e=>{e.preventDefault()
  addMsg('You: '+t,'me');i.value='';if(window.AidenNative)AidenNative.ask(t,useCamera);});
 document.getElementById('avatar').addEventListener('click',()=>{
  if(window.AidenNative)AidenNative.talk(useCamera);});
-document.getElementById('camera').addEventListener('click',()=>{useCamera=!useCamera;
- document.getElementById('camera').textContent=useCamera?'Camera: ON':'Camera: off';
- if(useCamera&&window.AidenNative)AidenNative.cameraOn();});
+function setCamera(on){useCamera=on;cameraPending=false;
+ document.getElementById('camera').textContent=on?'Camera: ON':'Camera: off';}
+function onCameraState(on){setCamera(on);if(!on)onStatus('Camera off');}
+document.getElementById('camera').addEventListener('click',()=>{
+ if(cameraPending)return;
+ if(useCamera){setCamera(false);if(window.AidenNative)AidenNative.cameraOff();}
+ else{cameraPending=true;document.getElementById('camera').textContent='Camera: …';
+  if(window.AidenNative)AidenNative.cameraOn();else setCamera(false);}});
 document.getElementById('sync').addEventListener('click',()=>{
  const u=document.getElementById('url').value.trim();
  if(!u){onSyncProgress('Enter base URL first');return;}

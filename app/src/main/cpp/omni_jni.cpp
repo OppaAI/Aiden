@@ -11,5 +11,5 @@ Java_dev_oppaai_aiden_OmniEngine_nativeStatus(JNIEnv* e, jobject) {
 extern "C" JNIEXPORT jstring JNICALL
 Java_dev_oppaai_aiden_OmniEngine_nativeTurn(JNIEnv* e, jobject, jstring, jstring,
     jstring, jbyteArray, jbyteArray, jstring) {
-    return e->NewStringUTF("ERROR: libmtmd not linked yet (stage 2). Model files synced OK.");
+    return e->NewStringUTF("ERROR: libmtmd not linked yet (stage 2).");
 }

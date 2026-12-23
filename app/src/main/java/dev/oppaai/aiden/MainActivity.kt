@@ -30,9 +30,10 @@ class MainActivity : Activity(), LifecycleOwner {
     override val lifecycle get() = registry
     private lateinit var web: WebView
     @Volatile private var recording = false
+    @Volatile private var recordSession = 0
     @Volatile private var lastJpeg: ByteArray? = null
-    private val syncing = AtomicBoolean(false)
-    companion object { @Volatile var current: MainActivity? = null }
+    companion object { @Volatile var current: MainActivity? = null
+        private val syncing = AtomicBoolean(false) } // process-wide: survives recreation
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b); registry.currentState = androidx.lifecycle.Lifecycle.State.CREATED
@@ -46,6 +47,7 @@ class MainActivity : Activity(), LifecycleOwner {
         registry.currentState = androidx.lifecycle.Lifecycle.State.RESUMED }
     override fun onPause() { if (current === this) current = null
         registry.currentState = androidx.lifecycle.Lifecycle.State.STARTED; super.onPause() }
+    override fun onStop() { registry.currentState = androidx.lifecycle.Lifecycle.State.CREATED; super.onStop() }
     override fun onDestroy() { registry.currentState = androidx.lifecycle.Lifecycle.State.DESTROYED; super.onDestroy() }
 
     private fun js(code: String) = runOnUiThread { web.evaluateJavascript(code, null) }
@@ -54,7 +56,7 @@ class MainActivity : Activity(), LifecycleOwner {
 
     private fun startCamera() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            js("onStatus('Camera permission needed')"); return }
+            js("onCameraState(false);onStatus('Camera permission needed')"); return }
         val fut = ProcessCameraProvider.getInstance(this)
         fut.addListener({
             val provider = fut.get()
@@ -62,17 +64,28 @@ class MainActivity : Activity(), LifecycleOwner {
                 ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
             analysis.setAnalyzer(Executors.newSingleThreadExecutor()) { proxy ->
                 lastJpeg = proxyToJpeg(proxy); proxy.close() }
-            provider.unbindAll()
-            provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
-            js("onStatus('Camera on: frame attached to next turn')")
+            try { provider.unbindAll()
+                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+                js("onCameraState(true);onStatus('Camera on: frame attached to next turn')")
+            } catch (e: Exception) { js("onCameraState(false);onStatus('Camera failed: ${esc(e.message ?: "error")}')") }
         }, ContextCompat.getMainExecutor(this))
+    }
+    private fun stopCamera() {
+        lastJpeg = null
+        val fut = ProcessCameraProvider.getInstance(this)
+        fut.addListener({ fut.get().unbindAll() }, ContextCompat.getMainExecutor(this))
     }
     private fun proxyToJpeg(p: ImageProxy): ByteArray? {
         if (p.format != ImageFormat.YUV_420_888) return null
-        val y = p.planes[0].buffer; val u = p.planes[1].buffer; val v = p.planes[2].buffer
-        val nv21 = ByteArray(y.remaining() + u.remaining() + v.remaining())
-        y.get(nv21, 0, y.remaining()); v.get(nv21, y.position(), v.remaining())
-        u.get(nv21, y.position() + v.position(), u.remaining())
+        val w = p.width; val h = p.height
+        val nv21 = ByteArray(w * h * 3 / 2)
+        val yp = p.planes[0]; val up = p.planes[1]; val vp = p.planes[2]
+        for (row in 0 until h) for (col in 0 until w)
+            nv21[row * w + col] = yp.buffer.get(row * yp.rowStride + col * yp.pixelStride)
+        var i = w * h
+        for (row in 0 until h / 2) for (col in 0 until w / 2) {
+            nv21[i++] = vp.buffer.get(row * vp.rowStride + col * vp.pixelStride)
+            nv21[i++] = up.buffer.get(row * up.rowStride + col * up.pixelStride) }
         val out = ByteArrayOutputStream()
         YuvImage(nv21, ImageFormat.NV21, p.width, p.height, null)
             .compressToJpeg(Rect(0,0,p.width,p.height), 80, out)
@@ -81,7 +94,7 @@ class MainActivity : Activity(), LifecycleOwner {
     private fun recordAndTurn(useCamera: Boolean) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             js("onStatus('Mic permission needed')"); return }
-        recording = true; js("onStatus('Listening… tap avatar to stop')")
+        recording = true; val session = ++recordSession; js("onStatus('Listening… tap avatar to stop')")
         thread {
             val rate = 16000
             val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO,
@@ -89,11 +102,17 @@ class MainActivity : Activity(), LifecycleOwner {
             val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, rate*2))
             val buf = ByteArrayOutputStream(); val chunk = ByteArray(3200)
-            rec.startRecording()
-            while (recording && buf.size() < rate * 2 * 20) { // 20s cap
-                val n = rec.read(chunk, 0, chunk.size); if (n > 0) buf.write(chunk, 0, n) }
-            rec.stop(); rec.release()
-            turn("", buf.toByteArray(), if (useCamera) lastJpeg else null)
+            var failed = false
+            try { rec.startRecording()
+                while (recording && session == recordSession && buf.size() < rate * 2 * 20) { // 20s cap
+                    val n = rec.read(chunk, 0, chunk.size)
+                    if (n < 0) { failed = true; break } // e.g. ERROR_DEAD_OBJECT: recreate next tap
+                    if (n > 0) buf.write(chunk, 0, n) }
+            } catch (_: Exception) { failed = true }
+            finally { if (session == recordSession) recording = false
+                try { rec.stop() } catch (_: Exception) {}; rec.release() }
+            if (failed) js("onStatus('Mic error — tap avatar to retry')")
+            else turn("", buf.toByteArray(), if (useCamera) lastJpeg else null)
         }
     }
     private fun turn(text: String, pcm: ByteArray?, jpeg: ByteArray?) {
@@ -142,8 +161,12 @@ class MainActivity : Activity(), LifecycleOwner {
                     val sha = MessageDigest.getInstance("SHA-256")
                     tmp.inputStream().use { s -> val b = ByteArray(1 shl 20)
                         while (true) { val n = s.read(b); if (n < 0) break; sha.update(b,0,n) } }
+                    val digest = sha.digest().joinToString(""){"%02x".format(it)}
+                    if (tmp.length() != OmniEngine.EXPECTED_SIZE[name] ||
+                        digest != OmniEngine.EXPECTED_SHA256[name]) {
+                        tmp.delete(); error("$name SHA-256/size mismatch, not installed") }
                     check(tmp.renameTo(out)) { "install $name failed" }
-                    js("onSyncProgress('$name SHA-256 ${sha.digest().joinToString(""){"%02x".format(it)}.take(16)}…')")
+                    js("onSyncProgress('$name SHA-256 verified ${digest.take(16)}…')")
                 } } catch (e: Exception) { js("onSyncProgress('Sync failed: ${esc(e.message ?: "error")}')") }
                 finally { syncing.set(false) } }
         }
@@ -152,6 +175,7 @@ class MainActivity : Activity(), LifecycleOwner {
         @JavascriptInterface fun ask(text: String, useCamera: Boolean) =
             turn(text, null, if (useCamera) lastJpeg else null)
         @JavascriptInterface fun cameraOn() = runOnUiThread { startCamera() }
+        @JavascriptInterface fun cameraOff() = runOnUiThread { stopCamera() }
         @JavascriptInterface fun showOverlay() {
             if (!Settings.canDrawOverlays(this@MainActivity))
                 startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
