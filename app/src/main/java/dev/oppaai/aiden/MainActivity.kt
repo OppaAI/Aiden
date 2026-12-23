@@ -21,6 +21,7 @@ import androidx.lifecycle.LifecycleRegistry
 import java.io.*
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -31,9 +32,15 @@ class MainActivity : Activity(), LifecycleOwner {
     private lateinit var web: WebView
     @Volatile private var recording = false
     @Volatile private var recordSession = 0
+    @Volatile private var stoppedByLifecycle = false
     @Volatile private var lastJpeg: ByteArray? = null
+    @Volatile private var cameraOn = false
+    @Volatile private var cameraForeground = true
+    @Volatile private var cameraGeneration = 0
+    private var analysisExecutor: ExecutorService? = null // main thread only
     companion object { @Volatile var current: MainActivity? = null
-        private val syncing = AtomicBoolean(false) } // process-wide: survives recreation
+        private val syncing = AtomicBoolean(false) // process-wide: survives recreation
+        @Volatile var syncStatus: String? = null } // last sync state, for recreated activity
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b); registry.currentState = androidx.lifecycle.Lifecycle.State.CREATED
@@ -43,37 +50,61 @@ class MainActivity : Activity(), LifecycleOwner {
         web.loadUrl("file:///android_asset/www/index.html")
         requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA), 1)
     }
-    override fun onResume() { super.onResume(); current = this
-        registry.currentState = androidx.lifecycle.Lifecycle.State.RESUMED }
+    override fun onResume() { super.onResume(); current = this; cameraForeground = true
+        registry.currentState = androidx.lifecycle.Lifecycle.State.RESUMED
+        syncStatus?.let { msg -> web.postDelayed({ // deliver shared sync state after recreation
+            if (current === this) { js("onSyncProgress('${esc(msg)}')")
+                if (!syncing.get()) syncStatus = null } }, 600) } }
     override fun onPause() { if (current === this) current = null
         registry.currentState = androidx.lifecycle.Lifecycle.State.STARTED; super.onPause() }
-    override fun onStop() { registry.currentState = androidx.lifecycle.Lifecycle.State.CREATED; super.onStop() }
+    override fun onStop() { if (recording) stoppedByLifecycle = true; recording = false
+        cameraForeground = false; lastJpeg = null
+        registry.currentState = androidx.lifecycle.Lifecycle.State.CREATED; super.onStop() }
     override fun onDestroy() { registry.currentState = androidx.lifecycle.Lifecycle.State.DESTROYED; super.onDestroy() }
 
     private fun js(code: String) = runOnUiThread { web.evaluateJavascript(code, null) }
+    // Sync worker may outlive its activity: route to whichever activity is current now.
+    private fun syncProgress(msg: String) { syncStatus = msg
+        (current ?: this).js("onSyncProgress('${esc(msg)}')") }
     private fun esc(s: String) = s.replace("\\","\\\\").replace("'","\\'").replace("\n","\\n")
     private fun modelFile(n: String) = File(filesDir, "models/$n")
 
     private fun startCamera() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             js("onCameraState(false);onStatus('Camera permission needed')"); return }
+        val gen = ++cameraGeneration
         val fut = ProcessCameraProvider.getInstance(this)
         fut.addListener({
-            val provider = fut.get()
-            val analysis = ImageAnalysis.Builder().setBackpressureStrategy(
-                ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
-            analysis.setAnalyzer(Executors.newSingleThreadExecutor()) { proxy ->
-                lastJpeg = proxyToJpeg(proxy); proxy.close() }
-            try { provider.unbindAll()
+            if (gen != cameraGeneration) return@addListener // superseded by cameraOff/newer start
+            try { val provider = fut.get()
+                val analysis = ImageAnalysis.Builder().setBackpressureStrategy(
+                    ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+                analysisExecutor?.shutdown()
+                val executor = Executors.newSingleThreadExecutor().also { analysisExecutor = it }
+                analysis.setAnalyzer(executor) { proxy ->
+                    try { val jpeg = proxyToJpeg(proxy)
+                        // Reject late frames from a stopped/superseded camera session.
+                        if (gen == cameraGeneration && cameraOn && cameraForeground) lastJpeg = jpeg
+                    } finally { proxy.close() } }
+                provider.unbindAll()
                 provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+                cameraOn = true
                 js("onCameraState(true);onStatus('Camera on: frame attached to next turn')")
-            } catch (e: Exception) { js("onCameraState(false);onStatus('Camera failed: ${esc(e.message ?: "error")}')") }
+            } catch (e: Exception) { cameraOn = false
+                analysisExecutor?.shutdown(); analysisExecutor = null
+                js("onCameraState(false);onStatus('Camera failed: ${esc(e.message ?: "error")}')") }
         }, ContextCompat.getMainExecutor(this))
     }
     private fun stopCamera() {
-        lastJpeg = null
+        val gen = ++cameraGeneration // invalidate in-flight analyzer results
+        cameraOn = false; lastJpeg = null
+        val executor = analysisExecutor; analysisExecutor = null
         val fut = ProcessCameraProvider.getInstance(this)
-        fut.addListener({ fut.get().unbindAll() }, ContextCompat.getMainExecutor(this))
+        fut.addListener({
+            if (gen != cameraGeneration) return@addListener // newer start/stop owns the camera now
+            try { fut.get().unbindAll() } catch (_: Exception) {}
+            finally { executor?.shutdown() } // after unbind, so no dispatched frame is rejected
+        }, ContextCompat.getMainExecutor(this))
     }
     private fun proxyToJpeg(p: ImageProxy): ByteArray? {
         if (p.format != ImageFormat.YUV_420_888) return null
@@ -92,8 +123,10 @@ class MainActivity : Activity(), LifecycleOwner {
         return out.toByteArray()
     }
     private fun recordAndTurn(useCamera: Boolean) {
+        if (!registry.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             js("onStatus('Mic permission needed')"); return }
+        stoppedByLifecycle = false
         recording = true; val session = ++recordSession; js("onStatus('Listening… tap avatar to stop')")
         thread {
             val rate = 16000
@@ -112,7 +145,10 @@ class MainActivity : Activity(), LifecycleOwner {
             finally { if (session == recordSession) recording = false
                 try { rec.stop() } catch (_: Exception) {}; rec.release() }
             if (failed) js("onStatus('Mic error — tap avatar to retry')")
-            else turn("", buf.toByteArray(), if (useCamera) lastJpeg else null)
+            // Skip the turn if onStop ended capture, or a newer session superseded this one.
+            else if (session == recordSession && !stoppedByLifecycle)
+                turn("", buf.toByteArray(),
+                    if (useCamera && cameraOn && cameraForeground) lastJpeg else null)
         }
     }
     private fun turn(text: String, pcm: ByteArray?, jpeg: ByteArray?) {
@@ -146,7 +182,8 @@ class MainActivity : Activity(), LifecycleOwner {
             else "LFM3-Omni not synced (model ${m.exists()}, mmproj ${p.exists()})"
         }
         @JavascriptInterface fun syncModel(base: String) {
-            if (!syncing.compareAndSet(false, true)) { js("onSyncProgress('Sync running')"); return }
+            if (!syncing.compareAndSet(false, true)) {
+                js("onSyncProgress('${esc(syncStatus ?: "Sync running")}')"); return }
             thread { try {
                 for (name in listOf(OmniEngine.MODEL, OmniEngine.MMPROJ)) {
                     val dir = File(filesDir, "models").apply { mkdirs() }
@@ -157,7 +194,7 @@ class MainActivity : Activity(), LifecycleOwner {
                             while (true) { val n = input.read(b); if (n < 0) break
                                 o.write(b,0,n); done += n
                                 if (done % (50L shl 20) < b.size)
-                                    js("onSyncProgress('$name ${done/1024/1024} MB')") } } }
+                                    syncProgress("$name ${done/1024/1024} MB") } } }
                     val sha = MessageDigest.getInstance("SHA-256")
                     tmp.inputStream().use { s -> val b = ByteArray(1 shl 20)
                         while (true) { val n = s.read(b); if (n < 0) break; sha.update(b,0,n) } }
@@ -166,14 +203,16 @@ class MainActivity : Activity(), LifecycleOwner {
                         digest != OmniEngine.EXPECTED_SHA256[name]) {
                         tmp.delete(); error("$name SHA-256/size mismatch, not installed") }
                     check(tmp.renameTo(out)) { "install $name failed" }
-                    js("onSyncProgress('$name SHA-256 verified ${digest.take(16)}…')")
-                } } catch (e: Exception) { js("onSyncProgress('Sync failed: ${esc(e.message ?: "error")}')") }
+                    syncProgress("$name SHA-256 verified ${digest.take(16)}…")
+                }
+                syncProgress("Sync complete: both files SHA-256 verified")
+                } catch (e: Exception) { syncProgress("Sync failed: ${e.message ?: "error"}") }
                 finally { syncing.set(false) } }
         }
         @JavascriptInterface fun talk(useCamera: Boolean) {
             if (recording) recording = false else recordAndTurn(useCamera) }
         @JavascriptInterface fun ask(text: String, useCamera: Boolean) =
-            turn(text, null, if (useCamera) lastJpeg else null)
+            turn(text, null, if (useCamera && cameraOn && cameraForeground) lastJpeg else null)
         @JavascriptInterface fun cameraOn() = runOnUiThread { startCamera() }
         @JavascriptInterface fun cameraOff() = runOnUiThread { stopCamera() }
         @JavascriptInterface fun showOverlay() {
