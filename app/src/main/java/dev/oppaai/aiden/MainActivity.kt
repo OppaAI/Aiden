@@ -53,12 +53,14 @@ class MainActivity : Activity(), LifecycleOwner {
     }
     override fun onResume() { super.onResume(); current = this; cameraForeground = true
         registry.currentState = androidx.lifecycle.Lifecycle.State.RESUMED
-        syncStatus?.let { msg -> web.postDelayed({ // deliver shared sync state after recreation
-            if (current === this) { js("onSyncProgress('${esc(msg)}')")
-                if (!syncing.get()) syncStatus = null } }, 600) } }
+        syncStatus?.let { web.postDelayed({ // deliver shared sync state after recreation
+            if (current === this) { val latest = syncStatus // read at run time, not capture time
+                if (latest != null) { js("onSyncProgress('${esc(latest)}')")
+                    // Clear only what was delivered; preserve a newer update.
+                    if (!syncing.get() && syncStatus === latest) syncStatus = null } } }, 600) } }
     override fun onPause() { if (current === this) current = null
         registry.currentState = androidx.lifecycle.Lifecycle.State.STARTED; super.onPause() }
-    override fun onStop() { if (recording) stoppedByLifecycle = true; recording = false
+    override fun onStop() { stoppedByLifecycle = true; recording = false // even if a stop tap raced ahead
         cameraForeground = false; lastJpeg = null
         registry.currentState = androidx.lifecycle.Lifecycle.State.CREATED; super.onStop() }
     override fun onDestroy() { registry.currentState = androidx.lifecycle.Lifecycle.State.DESTROYED
@@ -174,6 +176,10 @@ class MainActivity : Activity(), LifecycleOwner {
             else if (session == recordSession && !stoppedByLifecycle)
                 turn("", buf.toByteArray(),
                     if (useCamera && cameraOn && cameraForeground) lastJpeg else null)
+            // Lifecycle-cancelled: say so instead of leaving "Listening..." up.
+            // Session-scoped, so an older session cannot overwrite a newer one.
+            else if (session == recordSession)
+                js("onStatus('Recording cancelled - tap avatar to talk')")
         }
     }
     private fun turn(text: String, pcm: ByteArray?, jpeg: ByteArray?) {
